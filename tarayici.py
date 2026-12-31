@@ -5,6 +5,7 @@ import io
 import json
 import math
 import re
+import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,9 @@ from rapidfuzz import fuzz
 
 API = "https://json.tarkov.dev"
 MARKET = "https://api.tarkov-market.app/api/v1"
-ONBELLEK = Path(__file__).resolve().parent / "onbellek"
+# .exe icinde __file__ gecici klasoru gosterir; ayar ve onbellek exe'nin yaninda durmali
+KOK = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+ONBELLEK = KOK / "onbellek"
 FIYAT_OMRU = 10 * 60  # saniye
 ILK_OCR_BOYU = 1000   # buyuk goruntuler bu boyda parcalara bolunur
 IKON_ESIK = 0.45      # bunun altindaki ikon benzerligi "emin degilim" sayilir
@@ -31,12 +34,38 @@ TRADERLAR = {
     "5ac3b934156ae10c4430e83c": "Ragman", "5c0647fdd443bc2504c2d371": "Jaeger",
     "6617beeaa9cfa777ca915b7c": "Ref",
 }
+ISTASYONLAR = {
+    "5d484fba654e7600691aadf7": "Lavatory", "5d484fc8654e760065037abf": "Water Collector",
+    "5d484fcd654e7668ec2ec322": "Medstation", "5d484fd1654e76006732bf2e": "Nutrition Unit",
+    "5d484fda654e7600681d9315": "Workbench", "5d484fdf654e7600691aadf8": "Intelligence Center",
+    "5d494a3f5b56502f18c98a0e": "Booze Generator", "5d494a445b56502f18c98a10": "Bitcoin Farm",
+}
+PARALAR = {"5449016a4bdc2d6f028b456f", "5696686a4bdc2da3298b456a", "569668774bdc2da2298b4568"}
 
 
 def json_indir(url, **ek):
     r = requests.get(url, timeout=90, **ek)
     r.raise_for_status()
     return r.json()
+
+
+def tarifleri_indir(mod):
+    """Takas ve uretimler: [{tur, yer, seviye, gorev, gereken, odul}]"""
+    tarifler = []
+    for tur, uc in (("takas", "barters"), ("üretim", "crafts")):
+        for t in json_indir(f"{API}/{mod}/{uc}")["data"]:
+            # aletler harcanmaz; sartli esyalar (kunye seviyesi vb.) hesaplanamaz
+            gereken = [g for g in t["requiredItems"] if not (g.get("attributes") or {}).get("tool")]
+            odul = t.get("rewardItems") or [t.get("offeredItem") or t.get("productItem")]
+            if not gereken or not all(odul) or any(g.get("attributes") for g in gereken):
+                continue
+            tarifler.append({
+                "tur": tur, "gorev": bool(t.get("taskUnlock")),
+                "yer": TRADERLAR.get(t.get("trader")) or ISTASYONLAR.get(t.get("station"), "Hideout"),
+                "seviye": t.get("minTraderLevel") or t.get("level") or 1,
+                "gereken": [[g["item"], g["count"]] for g in gereken],
+                "odul": [[o["item"], o["count"]] for o in odul]})
+    return tarifler
 
 
 def tarkov_dev_indir(mod, dil):
@@ -51,8 +80,14 @@ def tarkov_dev_indir(mod, dil):
             "name": ceviri.get(e.get("name")), "shortName": ceviri.get(e.get("shortName")),
             "sellFor": [{"priceRUB": t.get("priceRUB"), "trader": TRADERLAR.get(t.get("trader"), "Trader")}
                         for t in e.get("sellToTrader") or []],
+            "traderAlis": min((t["priceRUB"] for t in e.get("buyFromTrader") or [] if t.get("priceRUB")),
+                              default=None),
         })
-    return {"items": esyalar, "fleaMarket": ana.get("fleaMarket") or {}}
+    try:
+        tarifler = tarifleri_indir(mod)
+    except Exception:
+        tarifler = []  # takas bilgisi olmadan da fiyatlar calissin
+    return {"items": esyalar, "fleaMarket": ana.get("fleaMarket") or {}, "tarifler": tarifler}
 
 
 def sade(s):
@@ -76,6 +111,7 @@ class Veritabani:
             self.zaman = time.time()
             for e in esyalar:
                 self._market_fiyati(e, market.get(e["id"]))
+        self._tarif_degerleri(esyalar, (veri or {}).get("tarifler") or [])
         self.esyalar = [e for e in esyalar if e.get("shortName") and e.get("name")
                         and e.get("width") and e.get("height")]
         self.indeks = defaultdict(list)
@@ -86,7 +122,7 @@ class Veritabani:
     def _dev_yukle(self):
         """Boyut, ikon ve yedek fiyatlar (tarkov.dev)."""
         ONBELLEK.mkdir(exist_ok=True)
-        dosya = ONBELLEK / f"tarkovdev_{self.mod}_{self.dil}.json"
+        dosya = ONBELLEK / f"tarkovdev2_{self.mod}_{self.dil}.json"
         self.zaman = dosya.stat().st_mtime if dosya.exists() else 0
         if time.time() - self.zaman > FIYAT_OMRU:
             try:
@@ -130,7 +166,10 @@ class Veritabani:
     def _market_fiyati(e, m):
         if not m:
             return
-        e["lastLowPrice"], e["avg24hPrice"] = m.get("price"), m.get("avg24hPrice")
+        e["guvenilir"] = m.get("haveMarketData", True)
+        e["avg24hPrice"], e["avg7"] = m.get("avg24hPrice"), m.get("avg7daysPrice")
+        # site "fiyat taze degil" diyorsa son fiyat yerine ortalama kullanilir
+        e["lastLowPrice"] = m.get("price") if e["guvenilir"] else (e["avg24hPrice"] or m.get("price"))
         e["types"] = [x for x in e.get("types") or [] if x != "noFlea"]
         if m.get("bannedOnFlea"):
             e["types"].append("noFlea")
@@ -152,6 +191,54 @@ class Veritabani:
                             or [[n, 1]],
             })
         return esyalar
+
+    def _tarif_degerleri(self, esyalar, tarifler):
+        """Her esyaya, en karli takas/uretimdeki payini yazar (e["tarif"]).
+
+        Odulun satis degeri malzemelere fiyatlariyla orantili bolunur; boylece ucuz bir
+        malzeme butun kari tek basina ustlenmez.
+        """
+        sozluk = {e["id"]: e for e in esyalar}
+
+        def satis(i):
+            e = sozluk.get(i)
+            if not e:
+                return 0
+            if i in PARALAR:
+                return e.get("basePrice") or 0
+            f = [x for x in (e.get("lastLowPrice"), e.get("avg24hPrice")) if x]
+            # tek ucuk ilana kanmamak icin dusuk olan fiyat alinir
+            return fiyat({**e, "lastLowPrice": min(f) if f else None}, self.oranlar)["en_iyi"]
+
+        def alis(i):
+            e = sozluk.get(i)
+            if not e:
+                return None
+            if i in PARALAR:
+                return e.get("basePrice")
+            secenek = [e["traderAlis"]] if e.get("traderAlis") else []
+            f = [x for x in (e.get("lastLowPrice"), e.get("avg24hPrice")) if x]
+            if f and "noFlea" not in (e.get("types") or []):
+                secenek.append(max(f))
+            return min(secenek) if secenek else None
+
+        for t in tarifler:
+            maliyetler = [(i, n, alis(i)) for i, n in t["gereken"]]
+            if any(not m for _, _, m in maliyetler):
+                continue
+            maliyet = sum(n * m for _, n, m in maliyetler)
+            kazanc = sum(n * satis(i) for i, n in t["odul"])
+            for i, n, m in maliyetler:
+                deger = kazanc * m / maliyet
+                e = sozluk[i]
+                if i in PARALAR or deger <= satis(i) * 1.15 + 3000:
+                    continue
+                if not e.get("tarif") or deger > e["tarif"]["deger"]:
+                    e["tarif"] = {
+                        "deger": deger, "tur": t["tur"], "yer": t["yer"], "seviye": t["seviye"],
+                        "gorev": t["gorev"], "gereken": n,
+                        "diger": [f"{k:g}x {sozluk[j].get('name')}" for j, k, _ in maliyetler if j != i],
+                        "odul": ", ".join(f"{k:g}x {(sozluk.get(j) or {}).get('name')}" for j, k in t["odul"])}
 
     def eski_mi(self):
         return time.time() - self.zaman > FIYAT_OMRU
@@ -207,6 +294,20 @@ def fiyat(e, oranlar=(0, 0)):
                     en_iyi=net, nereye="Flea")
     return dict(flea=flea, net=net, trader=trader, trader_ad=trader_ad,
                 en_iyi=trader or 0, nereye=trader_ad or "-")
+
+
+def piyasa(e, f):
+    """Flea fiyati ortalamaya gore nerede? -> (durum, fark, ortalama) ya da None."""
+    if f["nereye"] != "Flea" or not e.get("guvenilir", True) or not e.get("lastLowPrice"):
+        return None
+    ort7, ort24 = e.get("avg7"), e.get("avg24hPrice")
+    ort, sinir = (ort7, 0.10) if ort7 else (ort24, 0.20)
+    if not ort:
+        return None
+    fark = f["flea"] / ort - 1
+    if fark <= -sinir and (not ort24 or f["flea"] <= ort24):
+        return "bekle", fark, ort
+    return ("iyi" if fark >= sinir else "normal"), fark, ort
 
 
 # ---------------------------------------------------------------- ikonlar
@@ -331,12 +432,54 @@ class Bulgu:
 
     @property
     def slot(self):
-        return self.toplam / (self.esya["width"] * self.esya["height"])
+        return self.toplam / self.kare
 
-    def karar(self, esik):
+    @property
+    def kare(self):
+        return self.esya["width"] * self.esya["height"]
+
+    @property
+    def piyasa(self):
+        return piyasa(self.esya, self.fiyat)
+
+    def deger(self, tarif=True):
+        """Elden cikinca kaybedilecek deger: satis ya da takas/uretim payi."""
+        t = self.esya.get("tarif") if tarif else None
+        return max(self.fiyat["en_iyi"], t["deger"] if t else 0) * self.adet
+
+    def karar(self, esik, tarif=True):
         if not self.fiyat["en_iyi"]:
             return "yok"  # fiyat verisi yoksa "at" deme
-        return "at" if self.slot < esik else "tut"
+        if self.slot >= esik:
+            return "tut"
+        if self.deger(tarif) / self.kare >= esik:
+            return "sakla"
+        p = self.piyasa
+        if p and p[0] == "bekle" and self.slot / (1 + p[1]) >= esik:
+            return "tut"  # yalnizca gecici olarak ucuz
+        return "at"
+
+
+# icinde baska esya olabilir ya da takili parcalari fiyata girmez
+YER_ACMAZ = {"rig", "backpack", "container", "gun", "preset"}
+
+
+def yer_ac(bulgular, slot, tarif=True, koru=()):
+    """En az `slot` kare bosaltan en ucuz secim (bulgu listesi); yetmezse None."""
+    aday = [b for b in bulgular if b.emin and b.fiyat["en_iyi"] and id(b) not in koru
+            and not YER_ACMAZ & set(b.esya.get("types") or [])]
+    if slot < 1 or sum(b.kare for b in aday) < slot:
+        return None
+    # en[j]: en az j kare bosaltmanin (deger, kare, secim) karsiligi
+    en = [(0, 0, ())] + [None] * slot
+    for b in aday:
+        for j in range(slot, 0, -1):
+            o = en[max(0, j - b.kare)]
+            if o is not None:
+                yeni = (o[0] + b.deger(tarif), o[1] + b.kare, o[2] + (b,))
+                if en[j] is None or yeni[:2] < en[j][:2]:
+                    en[j] = yeni
+    return list(en[slot][2])
 
 
 def _parcala(db, y):
@@ -450,7 +593,7 @@ def yazi_tipi(boy):
     return ImageFont.load_default(boy)
 
 
-def ciz(img, bulgular, alan, esik=0, yazi_boyu=13):
+def ciz(img, bulgular, alan, esik=0, yazi_boyu=13, tarif=True, cikar=()):
     """Goruntuyu alana sigdirir, fiyatlari son boyutta yazar ki kucultulunce bozulmasin."""
     olcek = min(alan[0] / img.shape[1], alan[1] / img.shape[0], 3)
     im = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).resize(
@@ -460,14 +603,17 @@ def ciz(img, bulgular, alan, esik=0, yazi_boyu=13):
         x0, y0, x1, y1 = (v * olcek for v in b.kutu)
         if x1 - x0 < 6 or y1 - y0 < 6:
             continue
-        karar = b.karar(esik)
-        renk = {"at": (255, 107, 94), "yok": (170, 170, 170), "tut": (125, 220, 138)}[karar]
+        karar = "cikar" if id(b) in cikar else b.karar(esik, tarif)
+        renk = {"at": (255, 107, 94), "yok": (170, 170, 170), "tut": (125, 220, 138),
+                "sakla": (110, 180, 255), "cikar": (255, 150, 40)}[karar]
+        if karar == "cikar":
+            d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=renk + (70,))
         metin = kisa(b.toplam) + ("" if b.emin else "?") if karar != "yok" else "-"
         f = yazi_tipi(int(max(yazi_boyu, min(x1 - x0, y1 - y0, 110) * 0.22)))
         while f.size > 9 and d.textlength(metin, font=f) > x1 - x0 - 6:
             f = yazi_tipi(f.size - 1)
         g, yuk = d.textlength(metin, font=f), f.size + 4
-        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), outline=renk + (190,), width=2 if karar == "at" else 1)
+        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), outline=renk + (190,), width={"at": 2, "cikar": 4}.get(karar, 1))
         d.rectangle((x0 + 1, y1 - yuk - 1, x0 + g + 7, y1 - 1), fill=(0, 0, 0, 225))
         d.text((x0 + 4, y1 - yuk / 2 - 1), metin, font=f, fill=renk, anchor="lm")
     return im

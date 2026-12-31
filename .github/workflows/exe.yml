@@ -1,0 +1,38 @@
+name: exe
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  derle:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r gereksinimler.txt pyinstaller
+      - run: pyinstaller --noconfirm --onefile --windowed --name TarkovTarayici --collect-all rapidocr --hidden-import sina uygulama.py
+      - name: exe'yi sina
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\TarkovTarayici.exe -ArgumentList "--sina" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); Write-Output "zaman asimi" }
+          if (Test-Path dist\sina_sonuc.txt) { Get-Content dist\sina_sonuc.txt -Encoding utf8 }
+          "{0:N0} MB" -f ((Get-Item dist\TarkovTarayici.exe).Length / 1MB)
+          New-Item sina -ItemType Directory | Out-Null
+          Move-Item dist\sina_* sina
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sina
+          path: sina
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TarkovTarayici-exe
+          path: dist/TarkovTarayici.exe

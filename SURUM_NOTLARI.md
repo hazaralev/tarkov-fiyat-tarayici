@@ -1,5 +1,12 @@
 # Sürüm Notları
 
+## 1.0.3 (01.01.2027)
+- Yer aç: istenen slot kadar yeri en az kayıpla açacak eşyaları turuncu gösterir, "Bunu koru" ile eşya seçimden çıkarılır
+- Zaman sütunu: fiyat ortalamanın en az %10 altındaysa Bekle, üstündeyse Şimdi yazar
+- Takas ve üretim değeri: satışı ucuz ama takasta veya üretimde değerli eşyaya AT yerine mavi SAKLA yazar
+- Tarkov Market "fiyat taze değil" diyorsa son fiyat yerine 24 saatlik ortalama kullanılır
+- Python gerektirmeyen tek dosyalık .exe
+
 ## 1.0.2 (31.12.2026)
 - Ayarlar sekmesi eklendi: en az slot başı fiyat, oyun modu, dil, anahtar, hep üstte
 - Slot başı değeri sınırın altında kalan eşyalar kırmızı görünür ve AT yazar (varsayılan 20.000 ₽)

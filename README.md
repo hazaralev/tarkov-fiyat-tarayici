@@ -15,6 +15,10 @@ Anahtar girmeden de çalışır; o zaman fiyatlar tarkov.dev'den gelir. Tarkov M
 
 Slot başı değeri **Ayarlar** sekmesindeki sınırın (varsayılan 20.000 ₽) altında kalan eşyalar kırmızı görünür ve **AT** yazar. Yanında **?** olan eşya kesin tanınamamıştır, atmadan önce kendin kontrol et.
 
+- **SAKLA:** Satışı ucuz ama takasta veya üretimde değerli. Satıra tıklayınca hangi takas olduğunu görürsün; trader ve hideout seviyeni program bilmez.
+- **Zaman:** Flea fiyatı ortalamadan düşükse *Bekle*, yüksekse *Şimdi* yazar.
+- **Yer aç:** Kaç slot lazımsa yaz, en az kayıpla atabileceğin eşyalar turuncu olur. Açılan kareler yan yana olmayabilir.
+
 Oyun modu varsayılan olarak PVE'dir. PVP oynuyorsan ya da oyunun dili İngilizce değilse Ayarlar'dan değiştir.
 
 ## Sınırlar

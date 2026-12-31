@@ -4,3 +4,7 @@ onbellek/
 ortam/
 __pycache__/
 *.zip
+build/
+dist/
+*.spec
+sina_*
