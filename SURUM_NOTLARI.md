@@ -1,5 +1,13 @@
 # Sürüm Notları
 
+## 1.0.2 (31.12.2026)
+- Ayarlar sekmesi eklendi: en az slot başı fiyat, oyun modu, dil, anahtar, hep üstte
+- Slot başı değeri sınırın altında kalan eşyalar kırmızı görünür ve AT yazar (varsayılan 20.000 ₽)
+- Tablo yeniden düzenlendi: büyük yazı, kesilmeyen sütunlar, aynı eşyalar tek satırda
+- Başlığa tıklayınca sıralama, satıra tıklayınca flea ve trader ayrıntısı
+- Görüntü üstündeki fiyatlar daha okunaklı
+- Adı benzersiz eşyalarda gereksiz "?" azaltıldı, atlanan küçük eşyalar listeye alındı
+
 ## 1.0.1 (31.12.2026)
 - "410 Gone" hatası düzeltildi: tarkov.dev eski adresini kapatmıştı, yeni adrese geçildi
 - tarkov.dev'e ulaşılamazsa uygulama yalnızca Tarkov Market anahtarıyla da çalışır

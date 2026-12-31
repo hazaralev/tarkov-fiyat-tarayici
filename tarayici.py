@@ -1,4 +1,5 @@
 """Ekran goruntusundeki Tarkov esyalarini tanir ve fiyatlarini bulur."""
+import functools
 import hashlib
 import io
 import json
@@ -332,6 +333,11 @@ class Bulgu:
     def slot(self):
         return self.toplam / (self.esya["width"] * self.esya["height"])
 
+    def karar(self, esik):
+        if not self.fiyat["en_iyi"]:
+            return "yok"  # fiyat verisi yoksa "at" deme
+        return "at" if self.slot < esik else "tut"
+
 
 def _parcala(db, y):
     """OCR yan yana iki adi birlestirdiyse kelimelerden ayirir."""
@@ -395,7 +401,7 @@ def tara(img, db, ikon=ikon_getir):
                     skor = max(ikon_benzerligi(img, kutu, r) for r in yonler)
                 secenek.append((benz, skor, e, kutu))
         if not secenek:
-            if guven > 0.8 and len(sade(yazi)) > 1:
+            if guven > 0.8 and len(re.findall(r"[^\W\d_]", yazi)) > 2:
                 bilinmeyen.append(yazi)
             continue
         secenek.sort(key=lambda s: -(s[0] + (s[1] if s[1] is not None else 0.0)))
@@ -407,10 +413,15 @@ def tara(img, db, ikon=ikon_getir):
                 continue
             emin = benz == 1.0 and len({s[2]["id"] for s in secenek}) == 1
         else:
-            if skor < 0.2 or (benz < 1.0 and skor < IKON_ESIK):
+            tek_ad = benz == 1.0 and len({s[2]["id"] for s in secenek}) == 1
+            # adi benzersiz kucuk esyayi ikon zayif diye dusurme, "?" ile goster
+            kurtar = tek_ad and len(sade(yazi)) >= 4 and e["width"] * e["height"] <= 2
+            if (skor < 0.2 and not kurtar) or (benz < 1.0 and skor < IKON_ESIK):
                 bilinmeyen.append(yazi)
                 continue
-            emin = skor >= IKON_ESIK
+            rakip = max((s[1] for s in secenek if s[2]["id"] != e["id"] and s[1] is not None), default=-1.0)
+            emin = skor >= IKON_ESIK or (tek_ad and skor >= 0.2) or \
+                (benz == 1.0 and skor >= 0.3 and skor - rakip >= 0.15)
         adet = 1
         if {"ammo"} & set(e.get("types") or []) or sade(e["shortName"]) in ("rub", "usd", "eur"):
             for s in sayilar:
@@ -429,6 +440,7 @@ def kisa(n):
     return f"{n / 1000:.0f}K" if n >= 10_000 else (f"{n / 1000:.1f}K" if n >= 1000 else f"{n:.0f}")
 
 
+@functools.lru_cache(64)
 def yazi_tipi(boy):
     for ad in ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
         try:
@@ -438,31 +450,24 @@ def yazi_tipi(boy):
     return ImageFont.load_default(boy)
 
 
-def slot_rengi(slot):
-    if slot >= 40_000:
-        return (255, 196, 61)
-    if slot >= 20_000:
-        return (110, 220, 120)
-    if slot >= 10_000:
-        return (235, 235, 235)
-    return (165, 165, 165)
-
-
-def ciz(img, bulgular):
-    olcek = max(1, min(3, round(900 / max(img.shape[:2]))))
-    im = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-    if olcek > 1:
-        im = im.resize((im.width * olcek, im.height * olcek), Image.Resampling.LANCZOS)
+def ciz(img, bulgular, alan, esik=0, yazi_boyu=13):
+    """Goruntuyu alana sigdirir, fiyatlari son boyutta yazar ki kucultulunce bozulmasin."""
+    olcek = min(alan[0] / img.shape[1], alan[1] / img.shape[0], 3)
+    im = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).resize(
+        (max(1, int(img.shape[1] * olcek)), max(1, int(img.shape[0] * olcek))), Image.Resampling.LANCZOS)
     d = ImageDraw.Draw(im, "RGBA")
-    for b in bulgular:
+    for b in sorted(bulgular, key=lambda b: -b.esya["width"] * b.esya["height"]):
         x0, y0, x1, y1 = (v * olcek for v in b.kutu)
-        birim = min((x1 - x0) / 1, (y1 - y0) / 1)
-        f = yazi_tipi(max(11, int(min(birim, 90 * olcek) * 0.2)))
-        renk = slot_rengi(b.slot)
-        metin = kisa(b.toplam) + ("" if b.emin else " ?")
-        g = d.textlength(metin, font=f)
-        yuk = f.size + 6
-        d.rectangle((x0 + 2, y1 - yuk - 2, x0 + g + 12, y1 - 2), fill=(0, 0, 0, 205))
-        d.text((x0 + 7, y1 - yuk / 2 - 2), metin, font=f, fill=renk, anchor="lm")
-        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), outline=renk + (150,), width=max(1, olcek))
+        if x1 - x0 < 6 or y1 - y0 < 6:
+            continue
+        karar = b.karar(esik)
+        renk = {"at": (255, 107, 94), "yok": (170, 170, 170), "tut": (125, 220, 138)}[karar]
+        metin = kisa(b.toplam) + ("" if b.emin else "?") if karar != "yok" else "-"
+        f = yazi_tipi(int(max(yazi_boyu, min(x1 - x0, y1 - y0, 110) * 0.22)))
+        while f.size > 9 and d.textlength(metin, font=f) > x1 - x0 - 6:
+            f = yazi_tipi(f.size - 1)
+        g, yuk = d.textlength(metin, font=f), f.size + 4
+        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), outline=renk + (190,), width=2 if karar == "at" else 1)
+        d.rectangle((x0 + 1, y1 - yuk - 1, x0 + g + 7, y1 - 1), fill=(0, 0, 0, 225))
+        d.text((x0 + 4, y1 - yuk / 2 - 1), metin, font=f, fill=renk, anchor="lm")
     return im
