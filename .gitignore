@@ -1,0 +1,6 @@
+# anahtar ve kisisel ayarlar asla yuklenmez
+ayarlar.json
+onbellek/
+ortam/
+__pycache__/
+*.zip

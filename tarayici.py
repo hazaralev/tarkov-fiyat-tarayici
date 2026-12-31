@@ -1,0 +1,425 @@
+"""Ekran goruntusundeki Tarkov esyalarini tanir ve fiyatlarini bulur."""
+import hashlib
+import io
+import json
+import math
+import re
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import requests
+from PIL import Image, ImageDraw, ImageFont
+from rapidfuzz import fuzz
+
+API = "https://api.tarkov.dev/graphql"
+MARKET = "https://api.tarkov-market.app/api/v1"
+ONBELLEK = Path(__file__).resolve().parent / "onbellek"
+FIYAT_OMRU = 10 * 60  # saniye
+ILK_OCR_BOYU = 1000   # buyuk goruntuler bu boyda parcalara bolunur
+IKON_ESIK = 0.45      # bunun altindaki ikon benzerligi "emin degilim" sayilir
+
+SORGU = """query($lang: LanguageCode, $mode: GameMode) {
+  items(lang: $lang, gameMode: $mode) {
+    id name shortName width height types gridImageLink
+    basePrice avg24hPrice lastLowPrice
+    sellFor { priceRUB vendor { name normalizedName } }
+  }
+  fleaMarket(lang: $lang, gameMode: $mode) { sellOfferFeeRate sellRequirementFeeRate }
+}"""
+
+
+def sade(s):
+    return re.sub(r"[\W_]+", "", (s or "").casefold())
+
+
+# ---------------------------------------------------------------- fiyatlar
+class Veritabani:
+    def __init__(self, mod="regular", dil="en", anahtar=""):
+        self.mod, self.dil, self.anahtar = mod, dil, anahtar
+        self.uyari, self.kaynak = "", "tarkov.dev"
+        self._yukle()
+        if anahtar:
+            self._market_yukle()
+
+    def _market_yukle(self):
+        """Fiyatlari tarkov-market.com'dan alir; boyut ve ikonlar tarkov.dev'den kalir."""
+        yol = "/pve/items/all" if self.mod == "pve" else "/items/all"
+        try:
+            r = requests.get(MARKET + yol, headers={"x-api-key": self.anahtar}, timeout=60)
+            if r.status_code == 401:
+                raise RuntimeError("anahtar geçersiz ya da Pro üyelik yok")
+            if r.status_code == 429:
+                raise RuntimeError("istek sınırı doldu, 1 dakika bekle")
+            r.raise_for_status()
+            liste = {m["bsgId"]: m for m in r.json() if m.get("bsgId")}
+            if not liste:
+                raise RuntimeError("boş liste geldi")
+        except Exception as e:
+            self.uyari = f"Tarkov Market alınamadı ({e}), tarkov.dev fiyatları kullanılıyor"
+            self.zaman = 0  # sonraki taramada yeniden dene
+            return
+        self.kaynak = "tarkov-market.com"
+        self.zaman = time.time()
+        for e in self.esyalar:
+            m = liste.get(e["id"])
+            if not m:
+                continue
+            e["lastLowPrice"], e["avg24hPrice"] = m.get("price"), m.get("avg24hPrice")
+            e["types"] = [x for x in e.get("types") or [] if x != "noFlea"]
+            if m.get("bannedOnFlea"):
+                e["types"].append("noFlea")
+            if m.get("traderPriceRub"):
+                e["sellFor"] = [{"priceRUB": m["traderPriceRub"], "vendor": {
+                    "name": m.get("traderName") or "", "normalizedName": "trader"}}]
+
+    def _yukle(self):
+        ONBELLEK.mkdir(exist_ok=True)
+        dosya = ONBELLEK / f"veri_{self.mod}_{self.dil}.json"
+        self.zaman = dosya.stat().st_mtime if dosya.exists() else 0
+        if time.time() - self.zaman > FIYAT_OMRU:
+            try:
+                r = requests.post(API, json={"query": SORGU, "variables": {
+                    "lang": self.dil, "mode": self.mod}}, timeout=60)
+                r.raise_for_status()
+                veri = r.json()
+                esyalar = veri.get("data") or {}
+                if not esyalar.get("items"):
+                    raise RuntimeError(str(veri.get("errors"))[:200])
+                gecici = dosya.with_suffix(".tmp")
+                gecici.write_text(json.dumps(esyalar), encoding="utf-8")
+                gecici.replace(dosya)
+                self.zaman = time.time()
+            except Exception as e:
+                if not dosya.exists():
+                    raise RuntimeError(f"Fiyatlar indirilemedi: {e}") from e
+                saat = time.strftime("%d.%m %H:%M", time.localtime(self.zaman))
+                self.uyari = f"Fiyatlar güncellenemedi, {saat} verisi kullanılıyor"
+        veri = json.loads(dosya.read_text(encoding="utf-8"))
+        flea = veri.get("fleaMarket") or {}
+        self.oranlar = (flea.get("sellOfferFeeRate") or 0, flea.get("sellRequirementFeeRate") or 0)
+        self.esyalar = [e for e in veri["items"]
+                        if e and e.get("shortName")]
+        self.indeks = defaultdict(list)
+        for e in self.esyalar:
+            self.indeks[sade(e["shortName"])].append(e)
+        self.indeks.pop("", None)
+
+    def eski_mi(self):
+        return time.time() - self.zaman > FIYAT_OMRU
+
+    def adaylar(self, yazi):
+        """(yazi benzerligi 0-1, esya) listesi."""
+        s = sade(yazi)
+        if not s:
+            return []
+        if s in self.indeks:
+            return [(1.0, e) for e in self.indeks[s]]
+        if len(s) < 4:
+            return []
+        sonuc = []
+        for ad, liste in self.indeks.items():
+            if len(ad) < 3:
+                continue
+            p = fuzz.ratio(s, ad) / 100
+            # oyun uzun adlari kirpabiliyor
+            if len(ad) > len(s) and (ad.startswith(s) or ad.endswith(s)):
+                p = max(p, 0.86)
+            if p >= 0.8:
+                sonuc += [(p, e) for e in liste]
+        return sorted(sonuc, key=lambda x: -x[0])[:40]
+
+
+def flea_vergisi(taban, fiyat, oranlar):
+    """tarkov.dev'in kullandigi flea vergisi formulu (1 adet, indirimsiz)."""
+    if not taban or not fiyat:
+        return 0
+    po, pr = math.log10(taban / fiyat), math.log10(fiyat / taban)
+    if fiyat < taban:
+        po **= 1.08
+    else:
+        pr **= 1.08
+    return round(taban * oranlar[0] * 4 ** po + fiyat * oranlar[1] * 4 ** pr)
+
+
+def fiyat(e, oranlar=(0, 0)):
+    """Flea, vergi sonrasi flea ve en iyi trader fiyati."""
+    flea = None
+    if "noFlea" not in (e.get("types") or []):
+        flea = e.get("lastLowPrice") or e.get("avg24hPrice") or None
+    net = flea - flea_vergisi(e.get("basePrice"), flea, oranlar) if flea else None
+    trader, trader_ad = None, ""
+    for t in e.get("sellFor") or []:
+        v = t.get("vendor") or {}
+        if v.get("normalizedName") == "flea-market" or not t.get("priceRUB"):
+            continue
+        if trader is None or t["priceRUB"] > trader:
+            trader, trader_ad = t["priceRUB"], v.get("name") or ""
+    if net and net > (trader or 0):
+        return dict(flea=flea, net=net, trader=trader, trader_ad=trader_ad,
+                    en_iyi=net, nereye="Flea")
+    return dict(flea=flea, net=net, trader=trader, trader_ad=trader_ad,
+                en_iyi=trader or 0, nereye=trader_ad or "-")
+
+
+# ---------------------------------------------------------------- ikonlar
+def ikon_getir(url):
+    if not url:
+        return None
+    dosya = ONBELLEK / "ikonlar" / hashlib.md5(url.encode()).hexdigest()
+    try:
+        if not dosya.exists():
+            r = requests.get(url, timeout=15)
+            r.raise_for_status()
+            Image.open(io.BytesIO(r.content)).verify()
+            dosya.parent.mkdir(parents=True, exist_ok=True)
+            dosya.write_bytes(r.content)
+        im = Image.open(dosya).convert("RGBA")
+        zemin = Image.new("RGBA", im.size, (28, 28, 28, 255))
+        return cv2.cvtColor(np.array(Image.alpha_composite(zemin, im))[:, :, :3],
+                            cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+
+
+def ikon_benzerligi(img, kutu, ikon):
+    """Yazi seritlerini disarida birakip ikonu bolgede arar (-1..1)."""
+    x0, y0, x1, y1 = kutu
+    g, y = x1 - x0, y1 - y0
+    pay = max(3, int(min(g, y) * 0.06))
+    ikon = cv2.resize(ikon, (g, y), interpolation=cv2.INTER_AREA)
+    ust = int(min(g, y) * 0.24)
+    kes = max(3, int(min(g, y) * 0.06))
+    sablon = ikon[ust:y - kes, kes:g - kes]
+    X0, Y0 = max(0, x0 + kes - pay), max(0, y0 + ust - pay)
+    bolge = img[Y0:min(img.shape[0], y1 - kes + pay), X0:min(img.shape[1], x1 - kes + pay)]
+    if bolge.shape[0] < sablon.shape[0] or bolge.shape[1] < sablon.shape[1]:
+        return -1.0
+    a = cv2.GaussianBlur(bolge, (3, 3), 0)
+    b = cv2.GaussianBlur(sablon, (3, 3), 0)
+    return float(np.nan_to_num(cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)).max())
+
+
+# ---------------------------------------------------------------- OCR
+_ocr = None
+
+
+def ocr_motoru():
+    global _ocr
+    if _ocr is None:
+        import logging
+        from rapidocr import RapidOCR
+        _ocr = RapidOCR()
+        logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    return _ocr
+
+
+def yazilari_oku(img):
+    """[(yazi, guven, x0, y0, x1, y1)]"""
+    h, w = img.shape[:2]
+    adim = ILK_OCR_BOYU - 200
+    bulunan = []
+    for ty in range(0, max(1, h - 200), adim):
+        for tx in range(0, max(1, w - 200), adim):
+            parca = img[ty:ty + ILK_OCR_BOYU, tx:tx + ILK_OCR_BOYU]
+            olcek = 2 if max(parca.shape[:2]) <= 1000 else 1
+            r = ocr_motoru()(cv2.resize(parca, None, fx=olcek, fy=olcek,
+                                       interpolation=cv2.INTER_CUBIC), use_cls=False)
+            if r.txts is None:
+                continue
+            ph, pw = parca.shape[:2]
+            for yazi, guven, k in zip(r.txts, r.scores, r.boxes):
+                k = np.asarray(k) / olcek
+                x0, y0 = k.min(0)
+                x1, y1 = k.max(0)
+                # ic kenarda kesilmis yaziyi atla, komsu parcada tam gorunur
+                if (tx and x0 < 3) or (ty and y0 < 3) or \
+                   (tx + pw < w and x1 > pw - 3) or (ty + ph < h and y1 > ph - 3):
+                    continue
+                bulunan.append((yazi.strip(), float(guven), x0 + tx, y0 + ty, x1 + tx, y1 + ty))
+    tekil = []
+    for b in sorted(bulunan, key=lambda b: -(b[4] - b[2])):
+        cx, cy = (b[2] + b[4]) / 2, (b[3] + b[5]) / 2
+        if not any(t[2] <= cx <= t[4] and t[3] <= cy <= t[5] for t in tekil):
+            tekil.append(b)
+    return tekil
+
+
+def hucre_boyu(yazilar):
+    """Izgara adimini, esya adlarinin sag/ust kenar araliklarindan bulur."""
+    if not yazilar:
+        return 84.0
+    tahmin = float(np.median([y[5] - y[3] for y in yazilar])) * 4.6
+    farklar = []
+    for i, a in enumerate(yazilar):
+        for b in yazilar[i + 1:]:
+            for d in (abs(a[4] - b[4]), abs(a[3] - b[3])):
+                if tahmin * 0.7 < d < tahmin * 6:
+                    farklar.append(d)
+    if len(farklar) < 3:
+        return tahmin
+    f = np.array(farklar)
+    en_iyi, en_puan = tahmin, -1.0
+    for p in np.arange(tahmin * 0.75, tahmin * 1.3, 0.25):
+        kat = np.maximum(1, np.round(f / p))
+        puan = np.exp(-((f - kat * p) / 2.0) ** 2).sum() * np.exp(-((p / tahmin - 1) / 0.3) ** 2)
+        if puan > en_puan:
+            en_iyi, en_puan = float(p), puan
+    return en_iyi
+
+
+# ---------------------------------------------------------------- tarama
+@dataclass
+class Bulgu:
+    esya: dict
+    kutu: tuple
+    adet: int
+    emin: bool
+    yazi: str
+    fiyat: dict = field(default_factory=dict)
+
+    @property
+    def toplam(self):
+        return self.fiyat["en_iyi"] * self.adet
+
+    @property
+    def slot(self):
+        return self.toplam / (self.esya["width"] * self.esya["height"])
+
+
+def _parcala(db, y):
+    """OCR yan yana iki adi birlestirdiyse kelimelerden ayirir."""
+    yazi, guven, x0, y0, x1, y1 = y
+    if db.adaylar(yazi) or " " not in yazi:
+        return [y]
+    kelimeler, birim = yazi.split(), (x1 - x0) / len(yazi)
+
+    def bol(i):
+        if i == len(kelimeler):
+            return []
+        for j in range(len(kelimeler), i, -1):
+            if sade(" ".join(kelimeler[i:j])) in db.indeks:
+                kalan = bol(j)
+                if kalan is not None:
+                    return [(i, j)] + kalan
+        return None
+    cikti = []
+    for i, j in bol(0) or []:
+        bas = len(" ".join(kelimeler[:i])) + (1 if i else 0)
+        son = len(" ".join(kelimeler[:j]))
+        cikti.append((" ".join(kelimeler[i:j]), guven, x0 + bas * birim, y0, x0 + son * birim, y1))
+    return cikti or [y]
+
+
+def tara(img, db, ikon=ikon_getir):
+    """BGR goruntu -> (bulgular, eslesmeyen yazilar)"""
+    H, W = img.shape[:2]
+    ham = yazilari_oku(img)
+    sayilar = [y for y in ham if re.fullmatch(r"\d{1,3}([ .,]?\d{3})*", y[0])]
+    adlar = [p for y in ham if y not in sayilar and re.search(r"\w", y[0]) for p in _parcala(db, y)]
+    esleme = [(y, db.adaylar(y[0])) for y in adlar]
+    p = hucre_boyu([y for y, a in esleme if a and a[0][0] == 1.0] or adlar)
+
+    linkler = {e["gridImageLink"] for _, a in esleme for _, e in a if e.get("gridImageLink")}
+    with ThreadPoolExecutor(12) as havuz:
+        ikonlar = dict(zip(linkler, havuz.map(ikon, linkler)))
+
+    bulgular, bilinmeyen = [], []
+    for y, adaylar in esleme:
+        yazi, guven, x0, y0, x1, y1 = y
+        secenek = []
+        for benz, e in adaylar:
+            boyutlar = dict.fromkeys([(e["width"], e["height"]), (e["height"], e["width"])])
+            for g, b in boyutlar:
+                kutu = (int(round(x1 - g * p)), int(round(y0)),
+                        int(round(x1)), int(round(y0 + b * p)))
+                # goruntu disina tasan ya da adin sigmadigi yerlesim olamaz
+                if kutu[0] < -p * 0.15 or kutu[1] < -5 or kutu[2] > W + 5 \
+                        or kutu[3] > H + p * 0.15 or x1 - x0 > g * p * 1.12:
+                    continue
+                kutu = (max(0, kutu[0]), max(0, kutu[1]), min(W, kutu[2]), min(H, kutu[3]))
+                resim = ikonlar.get(e.get("gridImageLink"))
+                if resim is None:
+                    skor = None
+                else:
+                    yonler = [resim] if (g, b) == (e["width"], e["height"]) else [
+                        cv2.rotate(resim, cv2.ROTATE_90_CLOCKWISE),
+                        cv2.rotate(resim, cv2.ROTATE_90_COUNTERCLOCKWISE)]
+                    skor = max(ikon_benzerligi(img, kutu, r) for r in yonler)
+                secenek.append((benz, skor, e, kutu))
+        if not secenek:
+            if guven > 0.8 and len(sade(yazi)) > 1:
+                bilinmeyen.append(yazi)
+            continue
+        secenek.sort(key=lambda s: -(s[0] + (s[1] if s[1] is not None else 0.0)))
+        benz, skor, e, kutu = secenek[0]
+        if skor is None:
+            # ikon yoksa yalnizca tam ve tek anlamli ad guvenilirdir
+            if benz < 1.0 and benz < 0.9:
+                bilinmeyen.append(yazi)
+                continue
+            emin = benz == 1.0 and len({s[2]["id"] for s in secenek}) == 1
+        else:
+            if skor < 0.2 or (benz < 1.0 and skor < IKON_ESIK):
+                bilinmeyen.append(yazi)
+                continue
+            emin = skor >= IKON_ESIK
+        adet = 1
+        if {"ammo"} & set(e.get("types") or []) or sade(e["shortName"]) in ("rub", "usd", "eur"):
+            for s in sayilar:
+                cx, cy = (s[2] + s[4]) / 2, (s[3] + s[5]) / 2
+                if kutu[0] < cx < kutu[2] and kutu[3] - p * 0.4 < cy < kutu[3] + 3:
+                    adet = max(1, int(re.sub(r"\D", "", s[0])))
+        bulgular.append(Bulgu(e, kutu, adet, emin, yazi, fiyat(e, db.oranlar)))
+    bulgular.sort(key=lambda b: -b.toplam)
+    return bulgular, bilinmeyen
+
+
+# ---------------------------------------------------------------- cizim
+def kisa(n):
+    if n >= 999_500:
+        return f"{n / 1e6:.2f}M"
+    return f"{n / 1000:.0f}K" if n >= 10_000 else (f"{n / 1000:.1f}K" if n >= 1000 else f"{n:.0f}")
+
+
+def yazi_tipi(boy):
+    for ad in ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(ad, boy)
+        except OSError:
+            pass
+    return ImageFont.load_default(boy)
+
+
+def slot_rengi(slot):
+    if slot >= 40_000:
+        return (255, 196, 61)
+    if slot >= 20_000:
+        return (110, 220, 120)
+    if slot >= 10_000:
+        return (235, 235, 235)
+    return (165, 165, 165)
+
+
+def ciz(img, bulgular):
+    olcek = max(1, min(3, round(900 / max(img.shape[:2]))))
+    im = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    if olcek > 1:
+        im = im.resize((im.width * olcek, im.height * olcek), Image.Resampling.LANCZOS)
+    d = ImageDraw.Draw(im, "RGBA")
+    for b in bulgular:
+        x0, y0, x1, y1 = (v * olcek for v in b.kutu)
+        birim = min((x1 - x0) / 1, (y1 - y0) / 1)
+        f = yazi_tipi(max(11, int(min(birim, 90 * olcek) * 0.2)))
+        renk = slot_rengi(b.slot)
+        metin = kisa(b.toplam) + ("" if b.emin else " ?")
+        g = d.textlength(metin, font=f)
+        yuk = f.size + 6
+        d.rectangle((x0 + 2, y1 - yuk - 2, x0 + g + 12, y1 - 2), fill=(0, 0, 0, 205))
+        d.text((x0 + 7, y1 - yuk / 2 - 2), metin, font=f, fill=renk, anchor="lm")
+        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), outline=renk + (150,), width=max(1, olcek))
+    return im
