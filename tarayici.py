@@ -16,21 +16,42 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 from rapidfuzz import fuzz
 
-API = "https://api.tarkov.dev/graphql"
+API = "https://json.tarkov.dev"
 MARKET = "https://api.tarkov-market.app/api/v1"
 ONBELLEK = Path(__file__).resolve().parent / "onbellek"
 FIYAT_OMRU = 10 * 60  # saniye
 ILK_OCR_BOYU = 1000   # buyuk goruntuler bu boyda parcalara bolunur
 IKON_ESIK = 0.45      # bunun altindaki ikon benzerligi "emin degilim" sayilir
 
-SORGU = """query($lang: LanguageCode, $mode: GameMode) {
-  items(lang: $lang, gameMode: $mode) {
-    id name shortName width height types gridImageLink
-    basePrice avg24hPrice lastLowPrice
-    sellFor { priceRUB vendor { name normalizedName } }
-  }
-  fleaMarket(lang: $lang, gameMode: $mode) { sellOfferFeeRate sellRequirementFeeRate }
-}"""
+TRADERLAR = {
+    "54cb50c76803fa8b248b4571": "Prapor", "54cb57776803fa99248b456e": "Therapist",
+    "579dc571d53a0658a154fbec": "Fence", "58330581ace78e27b8b10cee": "Skier",
+    "5935c25fb3acc3127c3d8cd9": "Peacekeeper", "5a7c2eca46aef81a7ca2145d": "Mechanic",
+    "5ac3b934156ae10c4430e83c": "Ragman", "5c0647fdd443bc2504c2d371": "Jaeger",
+    "6617beeaa9cfa777ca915b7c": "Ref",
+}
+
+
+def json_indir(url, **ek):
+    r = requests.get(url, timeout=90, **ek)
+    r.raise_for_status()
+    return r.json()
+
+
+def tarkov_dev_indir(mod, dil):
+    """json.tarkov.dev verisini sadelestirir; adlar ayri dil dosyasindan gelir."""
+    ana = json_indir(f"{API}/{mod}/items")["data"]
+    ceviri = json_indir(f"{API}/{mod}/items_{dil}")["data"]
+    esyalar = []
+    for e in ana["items"].values():
+        esyalar.append({
+            **{k: e.get(k) for k in ("id", "width", "height", "types", "gridImageLink",
+                                     "basePrice", "lastLowPrice", "avg24hPrice")},
+            "name": ceviri.get(e.get("name")), "shortName": ceviri.get(e.get("shortName")),
+            "sellFor": [{"priceRUB": t.get("priceRUB"), "trader": TRADERLAR.get(t.get("trader"), "Trader")}
+                        for t in e.get("sellToTrader") or []],
+        })
+    return {"items": esyalar, "fleaMarket": ana.get("fleaMarket") or {}}
 
 
 def sade(s):
@@ -42,15 +63,53 @@ class Veritabani:
     def __init__(self, mod="regular", dil="en", anahtar=""):
         self.mod, self.dil, self.anahtar = mod, dil, anahtar
         self.uyari, self.kaynak = "", "tarkov.dev"
-        self._yukle()
-        if anahtar:
-            self._market_yukle()
+        veri = self._dev_yukle()
+        market = self._market_yukle() if anahtar else None
+        if veri is None and market is None:
+            raise RuntimeError(self.uyari)
+        flea = (veri or {}).get("fleaMarket") or {}
+        self.oranlar = (flea.get("sellOfferFeeRate") or 0, flea.get("sellRequirementFeeRate") or 0)
+        esyalar = veri["items"] if veri else self._marketten_esyalar(market)
+        if market:
+            self.kaynak = "tarkov-market.com"
+            self.zaman = time.time()
+            for e in esyalar:
+                self._market_fiyati(e, market.get(e["id"]))
+        self.esyalar = [e for e in esyalar if e.get("shortName") and e.get("name")
+                        and e.get("width") and e.get("height")]
+        self.indeks = defaultdict(list)
+        for e in self.esyalar:
+            self.indeks[sade(e["shortName"])].append(e)
+        self.indeks.pop("", None)
+
+    def _dev_yukle(self):
+        """Boyut, ikon ve yedek fiyatlar (tarkov.dev)."""
+        ONBELLEK.mkdir(exist_ok=True)
+        dosya = ONBELLEK / f"tarkovdev_{self.mod}_{self.dil}.json"
+        self.zaman = dosya.stat().st_mtime if dosya.exists() else 0
+        if time.time() - self.zaman > FIYAT_OMRU:
+            try:
+                veri = tarkov_dev_indir(self.mod, self.dil)
+                if not veri["items"]:
+                    raise RuntimeError("boş liste geldi")
+                gecici = dosya.with_suffix(".tmp")
+                gecici.write_text(json.dumps(veri), encoding="utf-8")
+                gecici.replace(dosya)
+                self.zaman = time.time()
+            except Exception as e:
+                if not dosya.exists():
+                    self.uyari = f"tarkov.dev verisi indirilemedi: {e}"
+                    return None
+                saat = time.strftime("%d.%m %H:%M", time.localtime(self.zaman))
+                self.uyari = f"tarkov.dev güncellenemedi, {saat} verisi kullanılıyor"
+        return json.loads(dosya.read_text(encoding="utf-8"))
 
     def _market_yukle(self):
-        """Fiyatlari tarkov-market.com'dan alir; boyut ve ikonlar tarkov.dev'den kalir."""
+        """Fiyatlar (tarkov-market.com): {bsgId: esya}"""
         yol = "/pve/items/all" if self.mod == "pve" else "/items/all"
         try:
-            r = requests.get(MARKET + yol, headers={"x-api-key": self.anahtar}, timeout=60)
+            r = requests.get(MARKET + yol, headers={"x-api-key": self.anahtar}, timeout=60,
+                             params={"lang": {"cs": "cz", "pt": "po"}.get(self.dil, self.dil)})
             if r.status_code == 401:
                 raise RuntimeError("anahtar geçersiz ya da Pro üyelik yok")
             if r.status_code == 429:
@@ -59,55 +118,39 @@ class Veritabani:
             liste = {m["bsgId"]: m for m in r.json() if m.get("bsgId")}
             if not liste:
                 raise RuntimeError("boş liste geldi")
+            return liste
         except Exception as e:
-            self.uyari = f"Tarkov Market alınamadı ({e}), tarkov.dev fiyatları kullanılıyor"
+            onceki = self.uyari + "; " if self.uyari else ""
+            self.uyari = f"{onceki}Tarkov Market alınamadı ({e}), fiyatlar tarkov.dev'den"
             self.zaman = 0  # sonraki taramada yeniden dene
-            return
-        self.kaynak = "tarkov-market.com"
-        self.zaman = time.time()
-        for e in self.esyalar:
-            m = liste.get(e["id"])
-            if not m:
-                continue
-            e["lastLowPrice"], e["avg24hPrice"] = m.get("price"), m.get("avg24hPrice")
-            e["types"] = [x for x in e.get("types") or [] if x != "noFlea"]
-            if m.get("bannedOnFlea"):
-                e["types"].append("noFlea")
-            if m.get("traderPriceRub"):
-                e["sellFor"] = [{"priceRUB": m["traderPriceRub"], "vendor": {
-                    "name": m.get("traderName") or "", "normalizedName": "trader"}}]
+            return None
 
-    def _yukle(self):
-        ONBELLEK.mkdir(exist_ok=True)
-        dosya = ONBELLEK / f"veri_{self.mod}_{self.dil}.json"
-        self.zaman = dosya.stat().st_mtime if dosya.exists() else 0
-        if time.time() - self.zaman > FIYAT_OMRU:
-            try:
-                r = requests.post(API, json={"query": SORGU, "variables": {
-                    "lang": self.dil, "mode": self.mod}}, timeout=60)
-                r.raise_for_status()
-                veri = r.json()
-                esyalar = veri.get("data") or {}
-                if not esyalar.get("items"):
-                    raise RuntimeError(str(veri.get("errors"))[:200])
-                gecici = dosya.with_suffix(".tmp")
-                gecici.write_text(json.dumps(esyalar), encoding="utf-8")
-                gecici.replace(dosya)
-                self.zaman = time.time()
-            except Exception as e:
-                if not dosya.exists():
-                    raise RuntimeError(f"Fiyatlar indirilemedi: {e}") from e
-                saat = time.strftime("%d.%m %H:%M", time.localtime(self.zaman))
-                self.uyari = f"Fiyatlar güncellenemedi, {saat} verisi kullanılıyor"
-        veri = json.loads(dosya.read_text(encoding="utf-8"))
-        flea = veri.get("fleaMarket") or {}
-        self.oranlar = (flea.get("sellOfferFeeRate") or 0, flea.get("sellRequirementFeeRate") or 0)
-        self.esyalar = [e for e in veri["items"]
-                        if e and e.get("shortName")]
-        self.indeks = defaultdict(list)
-        for e in self.esyalar:
-            self.indeks[sade(e["shortName"])].append(e)
-        self.indeks.pop("", None)
+    @staticmethod
+    def _market_fiyati(e, m):
+        if not m:
+            return
+        e["lastLowPrice"], e["avg24hPrice"] = m.get("price"), m.get("avg24hPrice")
+        e["types"] = [x for x in e.get("types") or [] if x != "noFlea"]
+        if m.get("bannedOnFlea"):
+            e["types"].append("noFlea")
+        if m.get("traderPriceRub"):
+            e["sellFor"] = [{"priceRUB": m["traderPriceRub"], "trader": m.get("traderName") or "Trader"}]
+
+    @staticmethod
+    def _marketten_esyalar(market):
+        """tarkov.dev yoksa: boyut bilinmez, kare sayisindan olasi yerlesimler denenir."""
+        esyalar = []
+        for m in market.values():
+            n = max(1, int(m.get("slots") or 1))
+            esyalar.append({
+                "id": m["bsgId"], "name": m.get("name"), "shortName": m.get("shortName"),
+                "width": n, "height": 1, "gridImageLink": m.get("img"), "sellFor": [],
+                "basePrice": m.get("basePrice"),
+                "types": ["ammo"] if any("ammo" in str(x).lower() for x in m.get("tags") or []) else [],
+                "boyutlar": [[g, n // g] for g in range(1, n + 1) if n % g == 0 and max(g, n // g) <= 8]
+                            or [[n, 1]],
+            })
+        return esyalar
 
     def eski_mi(self):
         return time.time() - self.zaman > FIYAT_OMRU
@@ -154,11 +197,10 @@ def fiyat(e, oranlar=(0, 0)):
     net = flea - flea_vergisi(e.get("basePrice"), flea, oranlar) if flea else None
     trader, trader_ad = None, ""
     for t in e.get("sellFor") or []:
-        v = t.get("vendor") or {}
-        if v.get("normalizedName") == "flea-market" or not t.get("priceRUB"):
+        if not t.get("priceRUB"):
             continue
         if trader is None or t["priceRUB"] > trader:
-            trader, trader_ad = t["priceRUB"], v.get("name") or ""
+            trader, trader_ad = t["priceRUB"], t.get("trader") or ""
     if net and net > (trader or 0):
         return dict(flea=flea, net=net, trader=trader, trader_ad=trader_ad,
                     en_iyi=net, nereye="Flea")
@@ -333,7 +375,8 @@ def tara(img, db, ikon=ikon_getir):
         yazi, guven, x0, y0, x1, y1 = y
         secenek = []
         for benz, e in adaylar:
-            boyutlar = dict.fromkeys([(e["width"], e["height"]), (e["height"], e["width"])])
+            boyutlar = dict.fromkeys(map(tuple, e.get("boyutlar") or
+                                         [(e["width"], e["height"]), (e["height"], e["width"])]))
             for g, b in boyutlar:
                 kutu = (int(round(x1 - g * p)), int(round(y0)),
                         int(round(x1)), int(round(y0 + b * p)))
@@ -346,7 +389,7 @@ def tara(img, db, ikon=ikon_getir):
                 if resim is None:
                     skor = None
                 else:
-                    yonler = [resim] if (g, b) == (e["width"], e["height"]) else [
+                    yonler = [resim] if e.get("boyutlar") or (g, b) == (e["width"], e["height"]) else [
                         cv2.rotate(resim, cv2.ROTATE_90_CLOCKWISE),
                         cv2.rotate(resim, cv2.ROTATE_90_COUNTERCLOCKWISE)]
                     skor = max(ikon_benzerligi(img, kutu, r) for r in yonler)

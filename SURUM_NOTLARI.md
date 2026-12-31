@@ -1,5 +1,9 @@
 # Sürüm Notları
 
+## 1.0.1 (31.12.2026)
+- "410 Gone" hatası düzeltildi: tarkov.dev eski adresini kapatmıştı, yeni adrese geçildi
+- tarkov.dev'e ulaşılamazsa uygulama yalnızca Tarkov Market anahtarıyla da çalışır
+
 ## 1.0.0 (31.12.2026)
 İlk sürüm.
 - Envanter ekran görüntüsündeki eşyaları adından ve ikonundan tanır
